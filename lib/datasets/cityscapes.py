@@ -1,207 +1,100 @@
-# ------------------------------------------------------------------------------
-# Copyright (c) Microsoft
-# Licensed under the MIT License.
-# Written by Ke Sun (sunk@mail.ustc.edu.cn)
-# ------------------------------------------------------------------------------
-
 import os
-
 import cv2
 import numpy as np
-from PIL import Image
-
 import torch
-from torch.nn import functional as F
-
 from .base_dataset import BaseDataset
 
-class Cityscapes(BaseDataset):
-    def __init__(self, 
-                 root, 
-                 list_path, 
-                 num_samples=None, 
-                 num_classes=19,
-                 multi_scale=True, 
-                 flip=True, 
-                 ignore_label=-1, 
-                 base_size=2048, 
-                 crop_size=(512, 1024), 
-                 downsample_rate=1,
-                 scale_factor=16,
-                 mean=[0.485, 0.456, 0.406], 
-                 std=[0.229, 0.224, 0.225]):
 
-        super(Cityscapes, self).__init__(ignore_label, base_size,
-                crop_size, downsample_rate, scale_factor, mean, std,)
+class Cityscapes(BaseDataset):
+    def __init__(self, root, list_path, num_samples=None, num_classes=2,
+                 multi_scale=True, flip=True, ignore_label=-1, base_size=512,
+                 crop_size=(256, 256), downsample_rate=1, scale_factor=16,
+                 mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]):
+
+        super(Cityscapes, self).__init__(
+            ignore_label, base_size, crop_size,
+            downsample_rate, scale_factor, mean, std, )
 
         self.root = root
-        self.list_path = list_path
         self.num_classes = num_classes
-
         self.multi_scale = multi_scale
         self.flip = flip
-        
-        self.img_list = [line.strip().split() for line in open(root+list_path)]
+        self.image_set = 'train' if 'train' in list_path else 'val'
+        self.img_dir = os.path.join(self.root, self.image_set, 'images')
+        self.mask_dir = os.path.join(self.root, self.image_set, 'masks')
 
-        self.files = self.read_files()
-        if num_samples:
-            self.files = self.files[:num_samples]
+        self.img_list = [os.path.splitext(f)[0] for f in os.listdir(self.img_dir) if
+                         f.lower().endswith(('.jpg', '.png'))]
+        self.files = self.img_list
+        self.num_samples = len(self.files)
 
-        self.label_mapping = {-1: ignore_label, 0: ignore_label, 
-                              1: ignore_label, 2: ignore_label, 
-                              3: ignore_label, 4: ignore_label, 
-                              5: ignore_label, 6: ignore_label, 
-                              7: 0, 8: 1, 9: ignore_label, 
-                              10: ignore_label, 11: 2, 12: 3, 
-                              13: 4, 14: ignore_label, 15: ignore_label, 
-                              16: ignore_label, 17: 5, 18: ignore_label, 
-                              19: 6, 20: 7, 21: 8, 22: 9, 23: 10, 24: 11,
-                              25: 12, 26: 13, 27: 14, 28: 15, 
-                              29: ignore_label, 30: ignore_label, 
-                              31: 16, 32: 17, 33: 18}
-        self.class_weights = torch.FloatTensor([0.8373, 0.918, 0.866, 1.0345, 
-                                        1.0166, 0.9969, 0.9754, 1.0489,
-                                        0.8786, 1.0023, 0.9539, 0.9843, 
-                                        1.1116, 0.9037, 1.0865, 1.0955, 
-                                        1.0865, 1.1529, 1.0507]).cuda()
-    
-    def read_files(self):
-        files = []
-        if 'test' in self.list_path:
-            for item in self.img_list:
-                image_path = item
-                name = os.path.splitext(os.path.basename(image_path[0]))[0]
-                files.append({
-                    "img": image_path[0],
-                    "name": name,
-                })
-        else:
-            for item in self.img_list:
-                image_path, label_path = item
-                name = os.path.splitext(os.path.basename(label_path))[0]
-                files.append({
-                    "img": image_path,
-                    "label": label_path,
-                    "name": name,
-                    "weight": 1
-                })
-        return files
-        
-    def convert_label(self, label, inverse=False):
-        temp = label.copy()
-        if inverse:
-            for v, k in self.label_mapping.items():
-                label[temp == k] = v
-        else:
-            for k, v in self.label_mapping.items():
-                label[temp == k] = v
-        return label
+        # 计算强力类别权重
+        self.class_weights = self._compute_strong_weights()
+        print(f"==> [{self.image_set}] 加载成功: {self.num_samples} 张图")
+        print(f"类别权重: {self.class_weights}")
+
+    def _compute_strong_weights(self):
+        """针对超小前景计算强力权重"""
+        class_counts = np.zeros(self.num_classes)
+
+        for name in self.img_list:
+            mask_path = os.path.join(self.mask_dir, name + '.png')
+            if not os.path.exists(mask_path):
+                continue
+            mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+            if mask is None:
+                continue
+
+            mask = mask.astype(np.int64)
+            mask[mask > 0] = 1
+
+            for cls in range(self.num_classes):
+                class_counts[cls] += np.sum(mask == cls)
+
+        # 计算频率
+        total_pixels = np.sum(class_counts)
+        class_freq = class_counts / total_pixels
+
+        # 方法1：逆频率加权 + 强力系数
+        # 前景权重 = (总像素/前景像素) / 2  # 给予强力权重
+        # 背景权重 = 1
+        bg_weight = 1.0
+        fg_weight = (total_pixels / (class_counts[1] + 1e-10)) / 2  # 除以2避免权重过大
+
+        # 限制最大权重，避免数值不稳定
+        fg_weight = min(fg_weight, 100.0)
+
+        weights = torch.tensor([bg_weight, fg_weight], dtype=torch.float)
+
+        print(f"前景像素统计: {class_counts[1]}")
+        print(f"背景/前景比例: {class_counts[0] / class_counts[1]:.1f}:1")
+        print(f"前景权重: {fg_weight:.2f}")
+
+        return weights
+
+    def __len__(self):
+        return self.num_samples
 
     def __getitem__(self, index):
-        item = self.files[index]
-        name = item["name"]
-        # image = cv2.imread(os.path.join(self.root,'cityscapes',item["img"]),
-        #                    cv2.IMREAD_COLOR)
-        image = cv2.imread(os.path.join(self.root, item["img"]),
-                           cv2.IMREAD_COLOR)
-        size = image.shape
+        name = self.img_list[index]
+        img_path = os.path.join(self.img_dir, name + '.jpg')
+        if not os.path.exists(img_path):
+            img_path = os.path.join(self.img_dir, name + '.png')
 
-        if 'test' in self.list_path:
-            image = self.input_transform(image)
-            image = image.transpose((2, 0, 1))
+        image = cv2.imread(img_path, cv2.IMREAD_COLOR)
+        label_path = os.path.join(self.mask_dir, name + '.png')
+        label = cv2.imread(label_path, cv2.IMREAD_GRAYSCALE)
 
-            return image.copy(), np.array(size), name
+        if image is None:
+            image = np.zeros((self.crop_size[0], self.crop_size[1], 3), np.uint8)
+        if label is None:
+            label = np.zeros((image.shape[0], image.shape[1]), np.uint8)
 
-        # label = cv2.imread(os.path.join(self.root,'cityscapes',item["label"]),
-        #                    cv2.IMREAD_GRAYSCALE)
-        label = cv2.imread(os.path.join(self.root, item["label"]),
-                           cv2.IMREAD_GRAYSCALE)
-        label = self.convert_label(label)
+        # 将前景统一转为类别1
+        label = label.astype(np.int64)
+        label[label > 0] = 1
 
-        image, label = self.gen_sample(image, label, 
-                                self.multi_scale, self.flip)
+        # 图像保持原始0-255范围
+        image, label = self.gen_sample(image, label, self.multi_scale, self.flip)
 
-        return image.copy(), label.copy(), np.array(size), name
-
-    def multi_scale_inference(self, config, model, image, scales=[1], flip=False):
-        batch, _, ori_height, ori_width = image.size()
-        assert batch == 1, "only supporting batchsize 1."
-        image = image.numpy()[0].transpose((1,2,0)).copy()
-        stride_h = np.int(self.crop_size[0] * 1.0)
-        stride_w = np.int(self.crop_size[1] * 1.0)
-        final_pred = torch.zeros([1, self.num_classes,
-                                    ori_height,ori_width]).cuda()
-        for scale in scales:
-            new_img = self.multi_scale_aug(image=image,
-                                           rand_scale=scale,
-                                           rand_crop=False)
-            height, width = new_img.shape[:-1]
-                
-            if scale <= 1.0:
-                new_img = new_img.transpose((2, 0, 1))
-                new_img = np.expand_dims(new_img, axis=0)
-                new_img = torch.from_numpy(new_img)
-                preds = self.inference(config, model, new_img, flip)
-                preds = preds[:, :, 0:height, 0:width]
-            else:
-                new_h, new_w = new_img.shape[:-1]
-                rows = np.int(np.ceil(1.0 * (new_h - 
-                                self.crop_size[0]) / stride_h)) + 1
-                cols = np.int(np.ceil(1.0 * (new_w - 
-                                self.crop_size[1]) / stride_w)) + 1
-                preds = torch.zeros([1, self.num_classes,
-                                           new_h,new_w]).cuda()
-                count = torch.zeros([1,1, new_h, new_w]).cuda()
-
-                for r in range(rows):
-                    for c in range(cols):
-                        h0 = r * stride_h
-                        w0 = c * stride_w
-                        h1 = min(h0 + self.crop_size[0], new_h)
-                        w1 = min(w0 + self.crop_size[1], new_w)
-                        h0 = max(int(h1 - self.crop_size[0]), 0)
-                        w0 = max(int(w1 - self.crop_size[1]), 0)
-                        crop_img = new_img[h0:h1, w0:w1, :]
-                        crop_img = crop_img.transpose((2, 0, 1))
-                        crop_img = np.expand_dims(crop_img, axis=0)
-                        crop_img = torch.from_numpy(crop_img)
-                        pred = self.inference(config, model, crop_img, flip)
-                        preds[:,:,h0:h1,w0:w1] += pred[:,:, 0:h1-h0, 0:w1-w0]
-                        count[:,:,h0:h1,w0:w1] += 1
-                preds = preds / count
-                preds = preds[:,:,:height,:width]
-
-            preds = F.interpolate(
-                preds, (ori_height, ori_width), 
-                mode='bilinear', align_corners=config.MODEL.ALIGN_CORNERS
-            )            
-            final_pred += preds
-        return final_pred
-
-    def get_palette(self, n):
-        palette = [0] * (n * 3)
-        for j in range(0, n):
-            lab = j
-            palette[j * 3 + 0] = 0
-            palette[j * 3 + 1] = 0
-            palette[j * 3 + 2] = 0
-            i = 0
-            while lab:
-                palette[j * 3 + 0] |= (((lab >> 0) & 1) << (7 - i))
-                palette[j * 3 + 1] |= (((lab >> 1) & 1) << (7 - i))
-                palette[j * 3 + 2] |= (((lab >> 2) & 1) << (7 - i))
-                i += 1
-                lab >>= 3
-        return palette
-
-    def save_pred(self, preds, sv_path, name):
-        palette = self.get_palette(256)
-        preds = np.asarray(np.argmax(preds.cpu(), axis=1), dtype=np.uint8)
-        for i in range(preds.shape[0]):
-            pred = self.convert_label(preds[i], inverse=True)
-            save_img = Image.fromarray(pred)
-            save_img.putpalette(palette)
-            save_img.save(os.path.join(sv_path, name[i]+'.png'))
-
-        
-        
+        return image.copy(), label.copy(), np.array(image.shape), name

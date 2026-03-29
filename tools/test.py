@@ -16,6 +16,9 @@ import timeit
 from pathlib import Path
 
 import numpy as np
+# 恢复必要的废弃别名
+np.int = int
+# 不要替换 np.bool
 
 import torch
 import torch.nn as nn

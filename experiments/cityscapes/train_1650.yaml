@@ -1,0 +1,60 @@
+GPUS: (0,)
+OUTPUT_DIR: 'output'
+LOG_DIR: 'log'
+WORKERS: 2
+
+DATASET:
+  DATASET: cityscapes
+  ROOT: 'F:/Strain_Project/data/'
+  TEST_SET: 'val'
+  TRAIN_SET: 'train'
+  NUM_CLASSES: 2
+MODEL:
+  NAME: seg_hrnet
+  PRETRAINED: 'F:/Strain_Project/HRNet-Semantic-Segmentation/pretrained_models/hrnet_w18_small_model_v2.pth'
+  EXTRA:
+    FINAL_CONV_KERNEL: 1
+    STAGE1:
+      NUM_MODULES: 1
+      NUM_RANCHES: 1
+      BLOCK: BOTTLENECK
+      NUM_BLOCKS: [1]
+      NUM_CHANNELS: [64]
+      FUSE_METHOD: SUM
+    STAGE2:
+      NUM_MODULES: 1
+      NUM_BRANCHES: 2
+      BLOCK: BASIC
+      NUM_BLOCKS: [2, 2]
+      NUM_CHANNELS: [18, 36]
+      FUSE_METHOD: SUM
+    STAGE3:
+      NUM_MODULES: 1
+      NUM_BRANCHES: 3
+      BLOCK: BASIC
+      NUM_BLOCKS: [2, 2, 2]
+      NUM_CHANNELS: [18, 36, 72]
+      FUSE_METHOD: SUM
+    STAGE4:
+      NUM_MODULES: 1
+      NUM_BRANCHES: 4
+      BLOCK: BASIC
+      NUM_BLOCKS: [2, 2, 2, 2]
+      NUM_CHANNELS: [18, 36, 72, 144]
+      FUSE_METHOD: SUM
+TRAIN:
+  IMAGE_SIZE: [256, 256]
+  BASE_SIZE: 512
+  BATCH_SIZE_PER_GPU: 1
+  BEGIN_EPOCH: 0
+  END_EPOCH: 100
+  OPTIMIZER: sgd
+  LR: 0.00005
+  WD: 0.0001
+  MOMENTUM: 0.9
+  SHUFFLE: true
+TEST:
+  IMAGE_SIZE: [256, 256]
+  BASE_SIZE: 512
+  BATCH_SIZE_PER_GPU: 1
+  MODEL_FILE: 'output/cityscapes/train_1650/final_state.pth'
